@@ -3,16 +3,19 @@
 
 Supports both standard MCP newline-delimited JSON-RPC 2.0 and Content-Length framing.
 """
+import datetime
 import json
 import os
 import sys
+import time
 import traceback
+
+RELAY_HOME = os.path.abspath(os.environ.get("COLAB_RELAY_HOME", os.path.expanduser("~/colab-relay")))
 
 try:
     from colab_relay import relay as relay_mod
     from colab_relay.lib import make_batch
 except ImportError:
-    RELAY_HOME = os.path.abspath(os.environ.get("COLAB_RELAY_HOME", os.path.expanduser("~/colab-relay")))
     if RELAY_HOME not in sys.path:
         sys.path.insert(0, RELAY_HOME)
     LIB_DIR = os.path.join(RELAY_HOME, "lib")
@@ -32,7 +35,11 @@ TOOLS = [
                 "refresh_live": {
                     "type": "boolean",
                     "description": "Run a live cycle/usage poll now instead of reading cached state/LOAD (default false).",
-                }
+                },
+                "include_old": {
+                    "type": "boolean",
+                    "description": "Include completed batches older than 7 days in recent_batches (default false).",
+                },
             },
         },
     },
@@ -151,6 +158,7 @@ TOOLS = [
                 "project": {"type": "string", "description": "Project ID (auto-detected across linked projects if omitted)."},
                 "tail_lines": {"type": "integer", "description": "Number of trailing stdout.log lines to return (default 60)."},
                 "include_errors": {"type": "boolean", "description": "Include FAIL_SAMPLE.txt if present (default true)."},
+                "max_artifacts": {"type": "integer", "description": "Maximum artifact paths to list (default 50, max 500)."},
             },
             "required": ["name"],
         },
@@ -235,7 +243,10 @@ def _handle_tool(name, args):
     args = args or {}
 
     if name == "colab_relay_status":
-        return r.status_dict(refresh=bool(args.get("refresh_live", False)))
+        return r.status_dict(
+            refresh=bool(args.get("refresh_live", False)),
+            include_old=bool(args.get("include_old", False)),
+        )
 
     if name == "colab_relay_link_project":
         return r.link_project(
@@ -334,18 +345,42 @@ def _handle_tool(name, args):
             raise FileNotFoundError(f"Batch {bname!r} not found in project {proj['id']!r}")
 
         art_dir = os.path.join(inbox, "artifacts")
-        artifacts = []
+        all_artifacts = []
         if os.path.isdir(art_dir):
             for dp, _, fns in os.walk(art_dir):
                 for fn in sorted(fns):
-                    artifacts.append(os.path.relpath(os.path.join(dp, fn), art_dir))
+                    all_artifacts.append(os.path.relpath(os.path.join(dp, fn), art_dir))
+        all_artifacts.sort()
+        max_art = max(1, min(500, int(args.get("max_artifacts", 50))))
+
+        status_path = os.path.join(inbox, "STATUS")
+        updated_at = status_kv.get("UPDATED")
+        ref_ts = None
+        if updated_at:
+            try:
+                ref_ts = datetime.datetime.strptime(updated_at, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=datetime.timezone.utc
+                ).timestamp()
+            except ValueError:
+                ref_ts = None
+        if ref_ts is None and os.path.isfile(status_path):
+            ref_ts = os.path.getmtime(status_path)
+            updated_at = relay_mod.iso_from_ts(ref_ts)
+        age_hours = round(max(0.0, (time.time() - ref_ts) / 3600.0), 2) if ref_ts is not None else None
+        is_terminal = status_kv.get("STATE") in ("DONE", "FAILED", "TIMEOUT", "CANCELLED")
+        stale = bool(is_terminal and age_hours is not None and age_hours >= 24.0)
 
         res = {
             "project": proj["id"],
             "batch": bname,
             "inbox_dir": inbox,
             "status": status_kv,
-            "artifacts": artifacts,
+            "updated_at": updated_at,
+            "age_hours": age_hours,
+            "stale": stale,
+            "artifact_count": len(all_artifacts),
+            "artifacts": all_artifacts[:max_art],
+            "artifacts_truncated": len(all_artifacts) > max_art,
             "stdout_tail": _tail_file(os.path.join(inbox, "stdout.log"), int(args.get("tail_lines", 60))),
         }
         fail_p = os.path.join(inbox, "FAIL_SAMPLE.txt")
@@ -428,7 +463,7 @@ def main():
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "colab-relay", "version": "0.1.1"},
+                    "serverInfo": {"name": "colab-relay", "version": "0.1.2"},
                 },
             }
         elif method == "ping":

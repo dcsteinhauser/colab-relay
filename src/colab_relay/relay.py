@@ -90,6 +90,15 @@ def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def iso_from_ts(ts):
+    if not ts:
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(float(ts), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, TypeError, OSError):
+        return None
+
+
 def colab_bin():
     env_bin = os.environ.get("COLAB_BIN")
     if env_bin:
@@ -2500,18 +2509,56 @@ print("CR_PROBE_JSON:" + json.dumps({{
         atomic_write_json(self.warm_pool_path, {})
         return stopped
 
-    def status_dict(self, refresh=False):
+    def status_dict(self, refresh=False, include_old=False, max_age_days=7, limit=10):
         if refresh or not os.path.isfile(self.load_path):
             self.run_cycle(force_refresh=True)
         load_kv = parse_kv_file(self.load_path)
         rstate = read_json(self.runtime_state_path, {"batches": {}})
         warm_pool = read_json(self.warm_pool_path, {})
         pid = self.daemon_pid()
-        batches_list = sorted(
-            rstate.get("batches", {}).values(),
-            key=lambda b: b.get("submitted_ts", 0),
-            reverse=True,
-        )
+        now_ts = time.time()
+
+        def _serialize_batch(b, is_terminal):
+            ref_ts = b.get("ended_ts") or b.get("submitted_ts") or now_ts
+            age_h = round(max(0.0, (now_ts - float(ref_ts)) / 3600.0), 2)
+            return {
+                "project_id": b["project_id"],
+                "name": b["name"],
+                "mode": b.get("mode", "configs"),
+                "state": b["state"],
+                "requested_accelerator": b.get("requested_accelerator", b.get("accelerator")),
+                "accelerator": b.get("accelerator"),
+                "bound_cu": round(b.get("bound_cu", 0.0), 3),
+                "reason": b.get("reason", ""),
+                "submitted_at": iso_from_ts(b.get("submitted_ts")),
+                "ended_at": iso_from_ts(b.get("ended_ts")),
+                "age_hours": age_h,
+                "stale": bool(is_terminal and age_h >= 24.0),
+            }
+
+        active_raw = []
+        terminal_raw = []
+        for b in rstate.get("batches", {}).values():
+            if b.get("state") == "RUNNING" or str(b.get("state", "")).startswith("HELD_"):
+                active_raw.append(b)
+            else:
+                terminal_raw.append(b)
+
+        active_raw.sort(key=lambda b: b.get("submitted_ts", 0), reverse=True)
+        terminal_raw.sort(key=lambda b: b.get("ended_ts") or b.get("submitted_ts") or 0, reverse=True)
+
+        active_batches = [_serialize_batch(b, False) for b in active_raw]
+        terminal_serialized = [_serialize_batch(b, True) for b in terminal_raw]
+
+        if include_old:
+            filtered_terminal = terminal_serialized
+        else:
+            max_age_h = float(max_age_days) * 24.0
+            filtered_terminal = [b for b in terminal_serialized if b["age_hours"] <= max_age_h]
+
+        recent_batches = filtered_terminal[: max(1, int(limit))] if not include_old else filtered_terminal
+        omitted_old_batches = len(terminal_serialized) - len(recent_batches)
+
         return {
             "daemon_running": pid is not None,
             "daemon_pid": pid,
@@ -2528,19 +2575,9 @@ print("CR_PROBE_JSON:" + json.dumps({{
                 }
                 for p in self.list_projects()
             ],
-            "recent_batches": [
-                {
-                    "project_id": b["project_id"],
-                    "name": b["name"],
-                    "mode": b.get("mode", "configs"),
-                    "state": b["state"],
-                    "requested_accelerator": b.get("requested_accelerator", b.get("accelerator")),
-                    "accelerator": b.get("accelerator"),
-                    "bound_cu": round(b.get("bound_cu", 0.0), 3),
-                    "reason": b.get("reason", ""),
-                }
-                for b in batches_list[:20]
-            ],
+            "active_batches": active_batches,
+            "recent_batches": recent_batches,
+            "omitted_old_batches": omitted_old_batches,
         }
 
 
@@ -2603,11 +2640,23 @@ def main():
                 for s, w in st["warm_pool"].items():
                     rem = max(0, int(w["expires_at_ts"] - time.time()))
                     print(f"  {s}: project={w['project_id']} hw={w['accelerator']} ttl_left={rem}s")
-            if st["recent_batches"]:
-                print("Recent Batches:")
-                for b in st["recent_batches"][:10]:
+
+            def _fmt_age(age_h):
+                return f"{age_h / 24.0:.1f}d ago" if age_h >= 48.0 else f"{age_h:.1f}h ago"
+
+            if st["active_batches"]:
+                print("Active Batches:")
+                for b in st["active_batches"]:
                     extra = f" ({b['reason']})" if b["reason"] else ""
-                    print(f"  {b['project_id']}/{b['name']}: {b['state']} [{b['accelerator']}, bound={b['bound_cu']} CU]{extra}")
+                    print(f"  {b['project_id']}/{b['name']}: {b['state']} [{b['accelerator']}, bound={b['bound_cu']} CU, {_fmt_age(b['age_hours'])}]{extra}")
+            if st["recent_batches"]:
+                print("Recent Completed Batches:")
+                for b in st["recent_batches"]:
+                    stale_tag = " [stale]" if b.get("stale") else ""
+                    extra = f" ({b['reason']})" if b["reason"] else ""
+                    print(f"  {b['project_id']}/{b['name']}: {b['state']} [{b['accelerator']}, bound={b['bound_cu']} CU, {_fmt_age(b['age_hours'])}]{stale_tag}{extra}")
+            if st.get("omitted_old_batches", 0) > 0:
+                print(f"  ({st['omitted_old_batches']} older completed batch(es) hidden; pass --json or include_old via MCP to view)")
     elif args.cmd == "init":
         caps_path = os.path.join(relay.home, "caps")
         print(f"Initialized colab-relay home: {relay.home}")

@@ -80,3 +80,11 @@ Every linked repo contains `.colab_relay/`:
 - **Startup Check (~45s)**: After submitting, set one `schedule` timer (`DurationSeconds: 45`) and end your turn. On wakeup, call `colab_relay_batch_status` to check `STATE` (`RUNNING`, `DONE`, or backoff `REASON`) and `stdout.log`.
 - **Zero-Token Long Wait**: Never poll in a loop. Use `schedule` timers sized to ~50–80% of expected runtime (or 3–5 min when waiting on capacity backoff).
 - **Ephemeral by default (`keep_warm_sec=0`)**: Leave `keep_warm_sec=0` so `colab stop` runs immediately on exit. Only set `keep_warm_sec=600` during active back-to-back debug loops, and call `colab_relay_stop_warm` when done.
+
+---
+
+## 4. Result Freshness & Inbox Hygiene
+
+- **Address batches by exact name:** Treat `.colab_relay/inbox/` as a per-batch receipt area. Never blindly glob across `inbox/*/` — you may pick up an older abandoned run.
+- **Check freshness before trusting results:** Verify `STATE=DONE`, `UPDATED=`, and `age_hours` / `stale` (`colab_relay_status` splits `active_batches` from `recent_batches` and hides completed runs older than 7 days unless `include_old=true`).
+- **Promote keeper outputs:** Copy final metrics/artifacts you intend to keep out of `inbox/<batch>/artifacts/` into your repo's own `outputs/` or `results/` folder.

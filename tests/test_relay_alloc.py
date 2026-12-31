@@ -711,6 +711,99 @@ class TestRelayAllocationAndReaper(unittest.TestCase):
         self.assertIn("want_artifacts_now = True", captured["code"])
         self.assertGreater(tinfo.get("last_art_sync_ts", 0), 0)
 
+    def test_status_dict_splits_active_and_filters_old_batches(self):
+        import time
+
+        now_ts = time.time()
+        rstate = {
+            "batches": {
+                "default/b_run": {
+                    "project_id": "default",
+                    "name": "b_run",
+                    "mode": "script",
+                    "state": "RUNNING",
+                    "accelerator": "L4",
+                    "bound_cu": 1.0,
+                    "submitted_ts": now_ts - 600,
+                },
+                "default/b_recent": {
+                    "project_id": "default",
+                    "name": "b_recent",
+                    "mode": "script",
+                    "state": "DONE",
+                    "accelerator": "L4",
+                    "bound_cu": 0.5,
+                    "submitted_ts": now_ts - 7500,
+                    "ended_ts": now_ts - 7200,
+                },
+                "default/b_stale": {
+                    "project_id": "default",
+                    "name": "b_stale",
+                    "mode": "script",
+                    "state": "DONE",
+                    "accelerator": "L4",
+                    "bound_cu": 0.5,
+                    "submitted_ts": now_ts - 49 * 3600,
+                    "ended_ts": now_ts - 48 * 3600,
+                },
+                "default/b_old": {
+                    "project_id": "default",
+                    "name": "b_old",
+                    "mode": "script",
+                    "state": "DONE",
+                    "accelerator": "L4",
+                    "bound_cu": 0.5,
+                    "submitted_ts": now_ts - 16 * 86400,
+                    "ended_ts": now_ts - 15 * 86400,
+                },
+            }
+        }
+        relay_mod.atomic_write_json(self.relay.runtime_state_path, rstate)
+        relay_mod.atomic_write(self.relay.load_path, "AUTH_OK=1\n")
+
+        st = self.relay.status_dict(refresh=False)
+        self.assertEqual([b["name"] for b in st["active_batches"]], ["b_run"])
+        self.assertFalse(st["active_batches"][0]["stale"])
+        self.assertEqual([b["name"] for b in st["recent_batches"]], ["b_recent", "b_stale"])
+        self.assertFalse(st["recent_batches"][0]["stale"])
+        self.assertTrue(st["recent_batches"][1]["stale"])
+        self.assertEqual(st["omitted_old_batches"], 1)
+
+        st_all = self.relay.status_dict(refresh=False, include_old=True)
+        self.assertEqual([b["name"] for b in st_all["recent_batches"]], ["b_recent", "b_stale", "b_old"])
+        self.assertEqual(st_all["omitted_old_batches"], 0)
+
+    def test_mcp_batch_status_caps_artifacts_and_flags_stale(self):
+        import datetime
+        import time
+        from colab_relay import mcp_server
+
+        proj = self.relay.list_projects()[0]
+        inbox = os.path.join(proj["dir"], "inbox", "b_many_art")
+        art_dir = os.path.join(inbox, "artifacts")
+        os.makedirs(art_dir, exist_ok=True)
+        for i in range(75):
+            with open(os.path.join(art_dir, f"f_{i:03d}.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+        old_ts = time.time() - 30 * 3600
+        old_iso = datetime.datetime.fromtimestamp(old_ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        status_path = os.path.join(inbox, "STATUS")
+        with open(status_path, "w", encoding="utf-8") as f:
+            f.write(f"STATE=DONE\nUPDATED={old_iso}\n")
+        os.utime(status_path, (old_ts, old_ts))
+
+        old_home = mcp_server.RELAY_HOME
+        mcp_server.RELAY_HOME = self.home
+        try:
+            res = mcp_server._handle_tool("colab_relay_batch_status", {"name": "b_many_art", "project": proj["id"]})
+        finally:
+            mcp_server.RELAY_HOME = old_home
+        self.assertEqual(res["artifact_count"], 75)
+        self.assertEqual(len(res["artifacts"]), 50)
+        self.assertTrue(res["artifacts_truncated"])
+        self.assertTrue(res["stale"])
+        self.assertGreaterEqual(res["age_hours"], 29.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
