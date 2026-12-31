@@ -43,14 +43,27 @@ if [[ "$BUILD_APP" -eq 1 && "$(uname -s)" == "Darwin" ]] && command -v swiftc >/
 fi
 
 if [[ "$INSTALL_PLUGIN" -eq 1 ]]; then
-  echo "==> Installing Antigravity plugin"
+  echo "==> Installing self-contained Antigravity plugin"
+  STAGE="$(mktemp -d)"
+  trap 'rm -rf "$STAGE"' EXIT
+  cp -R "$REPO_DIR/plugin/." "$STAGE/"
+  rm -rf "$STAGE/scripts/colab_relay"
+  cp -R "$REPO_DIR/src/colab_relay" "$STAGE/scripts/colab_relay"
+  find "$STAGE" \( -name '__pycache__' -o -name '*.pyc' -o -name '.DS_Store' \) -exec rm -rf {} +
+
+  DEST="$HOME/.gemini/config/plugins/colab-relay"
   if command -v agy >/dev/null 2>&1; then
-    agy plugin install "$REPO_DIR/plugin"
+    rm -rf "$DEST"
+    if ! agy plugin install "$STAGE"; then
+      echo "Falling back to direct plugin copy at $DEST"
+      mkdir -p "$HOME/.gemini/config/plugins"
+      rm -rf "$DEST"
+      cp -R "$STAGE" "$DEST"
+    fi
   else
-    DEST="$HOME/.gemini/config/plugins/colab-relay"
     mkdir -p "$HOME/.gemini/config/plugins"
     rm -rf "$DEST"
-    cp -R "$REPO_DIR/plugin" "$DEST"
+    cp -R "$STAGE" "$DEST"
     echo "Copied plugin to $DEST (install agy CLI to manage via 'agy plugin install')."
   fi
 fi

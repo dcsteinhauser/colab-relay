@@ -115,19 +115,19 @@ func findRelay(in procs: [Proc]) -> Proc? {
     return procs.first(where: isColabRelayDaemon)
 }
 
+func relayCmd(_ subArgs: [String]) -> [String] {
+    if FileManager.default.fileExists(atPath: relayScript) {
+        return ["python3", relayScript] + subArgs
+    } else if runCmd(["which", "colab-relay"]).code == 0 {
+        return ["colab-relay"] + subArgs
+    }
+    return ["python3", "-m", "colab_relay.relay"] + subArgs
+}
+
 func startRelay() -> String? {
     guard let procs = processes() else { return "macOS did not list processes." }
     if findRelay(in: procs) != nil { return nil }
-    let fm = FileManager.default
-    let cmd: [String]
-    if fm.fileExists(atPath: relayScript) {
-        cmd = ["python3", relayScript, "start-daemon"]
-    } else if runCmd(["which", "colab-relay"]).code == 0 {
-        cmd = ["colab-relay", "start-daemon"]
-    } else {
-        cmd = ["python3", "-m", "colab_relay.relay", "start-daemon"]
-    }
-    let r = runCmd(cmd)
+    let r = runCmd(relayCmd(["start-daemon"]))
     guard r.code == 0 else { return r.out.trimmingCharacters(in: .whitespacesAndNewlines) }
     for _ in 0..<20 where processes().flatMap(findRelay(in:)) == nil { usleep(150_000) }
     return nil
@@ -332,7 +332,7 @@ final class Model: ObservableObject {
         guard isRunning, stoppingAt == nil else {
             if stopVMs {
                 worker.async {
-                    _ = runCmd(["python3", relayScript, "stop-all"])
+                    _ = runCmd(relayCmd(["stop-all"]))
                     DispatchQueue.main.async { done() }
                 }
             } else {
@@ -347,7 +347,7 @@ final class Model: ObservableObject {
             self.worker.sync {}
             stopRelay(force: { self.lock.withLock { self.forceStop } })
             if stopVMs {
-                _ = runCmd(["python3", relayScript, "stop-all"])
+                _ = runCmd(relayCmd(["stop-all"]))
             }
             self.refresh {
                 self.stoppingAt = nil
@@ -364,7 +364,7 @@ final class Model: ObservableObject {
         guard !busyAction else { return }
         busyAction = true
         worker.async {
-            _ = runCmd(["python3", relayScript, "once"])
+            _ = runCmd(relayCmd(["once"]))
             DispatchQueue.main.async {
                 self.busyAction = false
                 self.refresh()
@@ -376,8 +376,8 @@ final class Model: ObservableObject {
         guard !busyAction else { return }
         busyAction = true
         worker.async {
-            _ = runCmd(["python3", relayScript, "stop-warm"])
-            _ = runCmd(["python3", relayScript, "once"])
+            _ = runCmd(relayCmd(["stop-warm"]))
+            _ = runCmd(relayCmd(["once"]))
             DispatchQueue.main.async {
                 self.busyAction = false
                 self.refresh()
@@ -389,8 +389,8 @@ final class Model: ObservableObject {
         guard !busyAction else { return }
         busyAction = true
         worker.async {
-            _ = runCmd(["python3", relayScript, "stop-all"])
-            _ = runCmd(["python3", relayScript, "once"])
+            _ = runCmd(relayCmd(["stop-all"]))
+            _ = runCmd(relayCmd(["once"]))
             DispatchQueue.main.async {
                 self.busyAction = false
                 self.refresh()
@@ -399,7 +399,10 @@ final class Model: ObservableObject {
     }
 
     func openInteractiveAuth() {
-        let script = "tell application \"Terminal\"\nactivate\ndo script \"bash '\(relayHome)/relay.sh' check\"\nend tell"
+        let checkCmd = FileManager.default.fileExists(atPath: relayHome + "/relay.sh")
+            ? "bash '\(relayHome)/relay.sh' check"
+            : "colab-relay check"
+        let script = "tell application \"Terminal\"\nactivate\ndo script \"\(checkCmd)\"\nend tell"
         DispatchQueue.global().async {
             _ = runCmd(["osascript", "-e", script])
         }
@@ -905,7 +908,7 @@ if let opt = options.first, ["--status", "--start", "--stop", "--stop-warm"].con
     case "--stop":
         stopRelay()
     case "--stop-warm":
-        let r = runCmd(["python3", relayScript, "stop-warm"])
+        let r = runCmd(relayCmd(["stop-warm"]))
         print(r.out.trimmingCharacters(in: .whitespacesAndNewlines))
         exit(r.code)
     case "--status":
