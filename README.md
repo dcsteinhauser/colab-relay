@@ -91,6 +91,10 @@ flowchart LR
 
 ## Quick Start
 
+### Option A: Standalone Antigravity Plugin (self-contained `.zip`)
+Download `colab-relay-plugin-v*.zip` from [GitHub Releases](https://github.com/dcsteinhauser/colab-relay/releases) and install it — the release zip bundles the full zero-dependency Python relay & MCP server, so you only need `uv tool install google-colab-cli && colab auth login`.
+
+### Option B: Full Install from Source (CLI + MCP + optional macOS menu-bar app)
 ```bash
 git clone https://github.com/dcsteinhauser/colab-relay.git
 cd colab-relay

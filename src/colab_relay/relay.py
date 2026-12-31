@@ -20,6 +20,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 RELAY_HOME = os.path.abspath(os.environ.get("COLAB_RELAY_HOME", os.path.expanduser("~/colab-relay")))
@@ -374,6 +375,7 @@ class Relay:
             "MAX_LAUNCH_ATTEMPTS": int(raw.get("MAX_LAUNCH_ATTEMPTS", "12")),
             "SECRETS_ENV_WHITELIST": whitelist,
             "MAX_ARTIFACT_MB": float(raw.get("MAX_ARTIFACT_MB", "250")),
+            "ARTIFACT_SYNC_INTERVAL_SEC": int(raw.get("ARTIFACT_SYNC_INTERVAL_SEC", "900")),
             "AUTH_MODE": raw.get("AUTH_MODE", "oauth2"),
             "PUBLIC_API_PROJECT": raw.get("PUBLIC_API_PROJECT", "").strip(),
         }
@@ -1252,10 +1254,15 @@ class Relay:
             chk = self.run_colab(["exec", "-s", sess_name, "-f", chk_path, "--timeout", "30"], timeout=45)
             if chk.returncode == 0:
                 return True, ""
+        except subprocess.TimeoutExpired:
+            return False, "drivemount check timed out"
         finally:
             os.unlink(chk_path)
 
-        proc = self.run_colab(["drivemount", "-s", sess_name, "/content/drive"], timeout=60)
+        try:
+            proc = self.run_colab(["drivemount", "-s", sess_name, "/content/drive"], timeout=60)
+        except subprocess.TimeoutExpired:
+            return False, "drivemount timed out"
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
             tf.write(
@@ -1267,6 +1274,8 @@ class Relay:
             chk2 = self.run_colab(["exec", "-s", sess_name, "-f", chk_path, "--timeout", "30"], timeout=45)
             if chk2.returncode == 0:
                 return True, ""
+        except subprocess.TimeoutExpired:
+            return False, "drivemount post-check timed out"
         finally:
             os.unlink(chk_path)
         return False, combined[:600]
@@ -1475,12 +1484,13 @@ print(json.dumps({{"launched": True, "pid": proc.pid}}))
             proj["dir"],
         )
 
-    def probe_and_pull_task(self, proj, b_state, task_id, tinfo, caps):
+    def probe_and_pull_task(self, proj, b_state, task_id, tinfo, caps, force_pull_artifacts=False):
         sess_name = tinfo["session"]
         job_id = f"{b_state['name']}_t{task_id}"
         remote_pull = f"content/_cr_pull_{job_id}.tar.gz"
         offset = int(tinfo.get("log_offset", 0))
         pulled = list(tinfo.get("pulled_results", []))
+        prev_art_meta = dict(tinfo.get("pulled_artifacts") or {})
         pull_globs = []
         j_path = os.path.join(proj["dir"], "outbox", f"{b_state['name']}.json")
         if os.path.isfile(j_path):
@@ -1489,6 +1499,13 @@ print(json.dumps({{"launched": True, "pid": proc.pid}}))
                     pull_globs = json.load(f).get("pull_globs") or []
             except Exception:
                 pull_globs = []
+
+        sync_interval = int(caps.get("ARTIFACT_SYNC_INTERVAL_SEC", 900))
+        now_poll = time.time()
+        last_sync = float(tinfo.get("last_art_sync_ts", 0.0))
+        want_periodic_artifacts = bool(
+            pull_globs and (force_pull_artifacts or (sync_interval > 0 and (now_poll - last_sync) >= sync_interval))
+        )
 
         max_art_bytes = int(caps["MAX_ARTIFACT_MB"] * 1024 * 1024)
         probe_code = f"""
@@ -1501,6 +1518,8 @@ out_tar = os.path.join(croot, "_cr_pull_{job_id}.tar.gz")
 offset = {offset}
 already = set({json.dumps(pulled)})
 pull_globs = {json.dumps(pull_globs)}
+want_artifacts_now = {bool(want_periodic_artifacts)}
+prev_art_meta = {json.dumps(prev_art_meta)}
 max_art_bytes = {max_art_bytes}
 
 done_path = os.path.join(job_dir, "done.json")
@@ -1538,20 +1557,26 @@ if os.path.isdir(res_dir):
             new_results.append(fn)
 
 art_files = []
+art_meta = {{}}
 skipped_mb = 0.0
-if done_obj is not None and pull_globs and os.path.isdir(repo_dir):
+if (done_obj is not None or want_artifacts_now) and pull_globs and os.path.isdir(repo_dir):
     seen = set()
     total_b = 0
     for pat in pull_globs:
         for m in sorted(glob.glob(os.path.join(repo_dir, pat), recursive=True)):
             if os.path.isfile(m) and m not in seen:
                 seen.add(m)
-                sz = os.path.getsize(m)
-                if total_b + sz <= max_art_bytes:
-                    total_b += sz
-                    art_files.append((m, os.path.relpath(m, repo_dir)))
+                rel_p = os.path.relpath(m, repo_dir)
+                st = os.stat(m)
+                sig = [st.st_size, int(st.st_mtime)]
+                if done_obj is None and prev_art_meta.get(rel_p) == sig:
+                    continue
+                if total_b + st.st_size <= max_art_bytes:
+                    total_b += st.st_size
+                    art_files.append((m, rel_p))
+                    art_meta[rel_p] = sig
                 else:
-                    skipped_mb += sz / (1024.0 * 1024.0)
+                    skipped_mb += st.st_size / (1024.0 * 1024.0)
 
 has_tar = bool(new_log or new_results or art_files)
 if has_tar:
@@ -1564,6 +1589,11 @@ if has_tar:
             tf.add(os.path.join(res_dir, fn), arcname=os.path.join("results", fn))
         for full_p, rel_p in art_files:
             tf.add(full_p, arcname=os.path.join("artifacts", rel_p))
+elif os.path.exists(out_tar):
+    try:
+        os.remove(out_tar)
+    except OSError:
+        pass
 
 print("CR_PROBE_JSON:" + json.dumps({{
     "done": done_obj is not None,
@@ -1572,6 +1602,8 @@ print("CR_PROBE_JSON:" + json.dumps({{
     "new_results": new_results,
     "has_tar": has_tar,
     "skipped_mb": round(skipped_mb, 2),
+    "art_meta": art_meta,
+    "synced_artifacts": bool(done_obj is not None or want_artifacts_now),
 }}))
 """
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as pf:
@@ -1599,55 +1631,119 @@ print("CR_PROBE_JSON:" + json.dumps({{
         info = None
         for line in (proc.stdout or "").splitlines():
             if line.startswith("CR_PROBE_JSON:"):
-                info = json.loads(line[len("CR_PROBE_JSON:") :])
+                try:
+                    info = json.loads(line[len("CR_PROBE_JSON:") :])
+                except (json.JSONDecodeError, ValueError) as je:
+                    msg = f"Malformed CR_PROBE_JSON: {_redact_snippet(str(je), 200)}"
+                    self.log(f"[probe-json-warn] {b_state['project_id']}/{b_state['name']} task {task_id}: {msg}", proj["dir"])
+                    return {"transient_error": msg}
         if info is None:
-            return {"transient_error": f"Missing CR_PROBE_JSON in probe output: {(proc.stdout or '')[:200]}"}
+            return {"transient_error": f"Missing CR_PROBE_JSON in probe output: {_redact_snippet(proc.stdout, 200)}"}
 
         inbox_dir = os.path.join(proj["dir"], "inbox", b_state["name"])
         os.makedirs(inbox_dir, exist_ok=True)
 
-        if info["has_tar"]:
+        if info.get("has_tar"):
             with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as dtf:
                 dl_tar = dtf.name
             try:
-                dl = self.run_colab(["download", "-s", sess_name, remote_pull, dl_tar], timeout=180)
-                if dl.returncode == 0 and os.path.isfile(dl_tar):
+                try:
+                    dl = self.run_colab(["download", "-s", sess_name, remote_pull, dl_tar], timeout=180)
+                except (subprocess.TimeoutExpired, OSError) as de:
+                    if isinstance(de, subprocess.TimeoutExpired):
+                        msg = (
+                            f"download timed out after {de.timeout}s "
+                            f"(stderr={_redact_snippet(de.stderr, 200)} stdout={_redact_snippet(de.stdout, 200)})"
+                        )
+                    else:
+                        msg = f"download OS error: {_redact_snippet(str(de), 200)}"
+                    self.log(f"[probe-download-timeout] {b_state['project_id']}/{b_state['name']} task {task_id} on '{sess_name}': {msg}", proj["dir"])
+                    return {"transient_error": msg}
+
+                if dl.returncode != 0 or not os.path.isfile(dl_tar):
+                    msg = f"download failed (rc={dl.returncode}): {_redact_snippet(dl.stderr or dl.stdout, 200)}"
+                    self.log(f"[probe-download-warn] {b_state['project_id']}/{b_state['name']} task {task_id} on '{sess_name}': {msg}", proj["dir"])
+                    return {"transient_error": msg}
+
+                log_chunk = None
+                results_buf = []
+                artifacts_buf = []
+                try:
                     with tarfile.open(dl_tar, "r:gz") as tf:
                         for member in tf.getmembers():
-                            if member.name == "log_chunk.bin":
-                                chunk = tf.extractfile(member).read()
-                                log_files = [os.path.join(inbox_dir, "stdout.log")]
-                                if b_state["n_tasks"] > 1:
-                                    log_files.append(os.path.join(inbox_dir, f"stdout_t{task_id}.log"))
-                                for lf_path in log_files:
-                                    with open(lf_path, "ab") as out_lf:
-                                        out_lf.write(chunk)
-                                tinfo["log_offset"] = offset + len(chunk)
-                            elif member.name.startswith("results/") and not member.isdir():
+                            if member.name == "log_chunk.bin" and member.isfile():
+                                fobj = tf.extractfile(member)
+                                if fobj is not None:
+                                    log_chunk = fobj.read()
+                            elif member.name.startswith("results/") and member.isfile():
                                 fn = os.path.basename(member.name)
-                                data = tf.extractfile(member).read().decode("utf-8", errors="replace")
-                                atomic_write(os.path.join(inbox_dir, fn), data)
-                                if fn not in tinfo["pulled_results"]:
-                                    tinfo["pulled_results"].append(fn)
+                                fobj = tf.extractfile(member)
+                                if fn and fobj is not None:
+                                    results_buf.append((fn, fobj.read().decode("utf-8", errors="replace")))
                             elif member.name.startswith("artifacts/") and member.isfile():
                                 rel_art = member.name[len("artifacts/") :]
                                 safe_rel = os.path.normpath(rel_art).lstrip(os.sep)
                                 if not safe_rel or safe_rel == "." or safe_rel.startswith(".."):
                                     continue
-                                art_root = os.path.realpath(os.path.join(inbox_dir, "artifacts"))
-                                os.makedirs(art_root, exist_ok=True)
-                                dest = os.path.realpath(os.path.join(art_root, safe_rel))
-                                if not dest.startswith(art_root + os.sep):
-                                    continue
-                                os.makedirs(os.path.dirname(dest), exist_ok=True)
                                 fobj = tf.extractfile(member)
                                 if fobj is not None:
-                                    with open(dest, "wb") as af:
-                                        af.write(fobj.read())
-                    self.run_colab(["rm", "-s", sess_name, remote_pull], timeout=30)
+                                    artifacts_buf.append((safe_rel, fobj.read()))
+                except (tarfile.TarError, EOFError, OSError) as te:
+                    msg = f"tar extract error: {_redact_snippet(str(te), 200)}"
+                    self.log(f"[probe-tar-warn] {b_state['project_id']}/{b_state['name']} task {task_id} on '{sess_name}': {msg}", proj["dir"])
+                    return {"transient_error": msg}
+
+                if log_chunk is not None:
+                    log_files = [os.path.join(inbox_dir, "stdout.log")]
+                    if b_state["n_tasks"] > 1:
+                        log_files.append(os.path.join(inbox_dir, f"stdout_t{task_id}.log"))
+                    for lf_path in log_files:
+                        with open(lf_path, "ab") as out_lf:
+                            out_lf.write(log_chunk)
+                    tinfo["log_offset"] = offset + len(log_chunk)
+
+                for fn, data in results_buf:
+                    atomic_write(os.path.join(inbox_dir, fn), data)
+                    if fn not in tinfo["pulled_results"]:
+                        tinfo["pulled_results"].append(fn)
+
+                if artifacts_buf:
+                    art_root = os.path.realpath(os.path.join(inbox_dir, "artifacts"))
+                    os.makedirs(art_root, exist_ok=True)
+                    for safe_rel, raw_b in artifacts_buf:
+                        dest = os.path.realpath(os.path.join(art_root, safe_rel))
+                        if not dest.startswith(art_root + os.sep):
+                            continue
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        with open(dest, "wb") as af:
+                            af.write(raw_b)
+
+                if info.get("synced_artifacts"):
+                    tinfo["last_art_sync_ts"] = time.time()
+                    if info.get("art_meta"):
+                        merged = dict(tinfo.get("pulled_artifacts") or {})
+                        merged.update(info["art_meta"])
+                        tinfo["pulled_artifacts"] = merged
+
+                try:
+                    rm_proc = self.run_colab(["rm", "-s", sess_name, remote_pull], timeout=30)
+                    if rm_proc.returncode != 0:
+                        self.log(
+                            f"[probe-rm-warn] {b_state['project_id']}/{b_state['name']} task {task_id} on '{sess_name}': "
+                            f"rm rc={rm_proc.returncode}: {_redact_snippet(rm_proc.stderr or rm_proc.stdout, 200)}",
+                            proj["dir"],
+                        )
+                except (subprocess.TimeoutExpired, OSError) as re_err:
+                    self.log(
+                        f"[probe-rm-warn] {b_state['project_id']}/{b_state['name']} task {task_id} on '{sess_name}': "
+                        f"rm cleanup non-fatal error: {_redact_snippet(str(re_err), 200)}",
+                        proj["dir"],
+                    )
             finally:
                 if os.path.exists(dl_tar):
                     os.unlink(dl_tar)
+        elif info.get("synced_artifacts"):
+            tinfo["last_art_sync_ts"] = time.time()
 
         return info
 
@@ -1785,7 +1881,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
 
                 if is_cancelled or elapsed_task > b_state["walltime_sec"]:
                     final_st = "CANCELLED" if is_cancelled else "TIMEOUT"
-                    self.probe_and_pull_task(proj, b_state, task_id, tinfo, caps)
+                    self.probe_and_pull_task(proj, b_state, task_id, tinfo, caps, force_pull_artifacts=True)
                     self.stop_vm(sess, reason=f"{b_key} {final_st}")
                     vms_mutated = True
                     tinfo["state"] = final_st
@@ -2221,11 +2317,12 @@ print("CR_PROBE_JSON:" + json.dumps({{
             print(f"colab-relay daemon already running (PID {existing})", file=sys.stderr)
             sys.exit(1)
         atomic_write(self.pid_path, f"{os.getpid()}\n")
-        stop_flag = {"stop": False}
+        stop_flag = {"stop": False, "signal": None}
         woke = {"woke": False}
 
         def on_term(signum, frame):
             stop_flag["stop"] = True
+            stop_flag["signal"] = signum
 
         def on_usr1(signum, frame):
             woke["woke"] = True
@@ -2233,6 +2330,18 @@ print("CR_PROBE_JSON:" + json.dumps({{
         signal.signal(signal.SIGINT, on_term)
         signal.signal(signal.SIGTERM, on_term)
         signal.signal(signal.SIGUSR1, on_usr1)
+
+        def _stop_caff(proc):
+            if proc is None:
+                return
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
         caff_proc = None
         self.log(f"colab-relay daemon started (PID {os.getpid()})")
@@ -2242,29 +2351,45 @@ print("CR_PROBE_JSON:" + json.dumps({{
                 force_ref = first_iter or woke["woke"]
                 first_iter = False
                 woke["woke"] = False
-                summary = self.run_cycle(force_refresh=force_ref)
-                need_awake = (summary["active_vms"] > 0) or (summary["warm_vms"] > 0) or (summary["held_batches"] > 0)
-                if need_awake and caff_proc is None and shutil.which("caffeinate"):
-                    caff_proc = subprocess.Popen(["caffeinate", "-i"], stdin=subprocess.DEVNULL)
-                elif not need_awake and caff_proc is not None:
-                    caff_proc.terminate()
-                    caff_proc.wait(timeout=5)
-                    caff_proc = None
+                try:
+                    summary = self.run_cycle(force_refresh=force_ref)
+                    need_awake = (summary["active_vms"] > 0) or (summary["warm_vms"] > 0) or (summary["held_batches"] > 0)
+                    if need_awake and caff_proc is None and shutil.which("caffeinate"):
+                        caff_proc = subprocess.Popen(["caffeinate", "-i"], stdin=subprocess.DEVNULL)
+                    elif not need_awake and caff_proc is not None:
+                        _stop_caff(caff_proc)
+                        caff_proc = None
+                except Exception:
+                    tb_red = _redact_snippet(traceback.format_exc(), 2000)
+                    try:
+                        self.log(f"[daemon-error] Unhandled exception in run_cycle (continuing loop): {tb_red}")
+                    except Exception:
+                        pass
 
-                poll_sec = self.load_caps()["POLL_SEC"]
+                try:
+                    poll_sec = int(self.load_caps()["POLL_SEC"])
+                except Exception:
+                    poll_sec = 30
                 for _ in range(max(1, poll_sec * 2)):
                     if stop_flag["stop"] or woke["woke"]:
                         break
                     time.sleep(0.5)
         finally:
-            if caff_proc is not None:
-                caff_proc.terminate()
+            _stop_caff(caff_proc)
             if os.path.isfile(self.pid_path):
                 try:
                     os.unlink(self.pid_path)
                 except OSError:
                     pass
-            self.log("colab-relay daemon stopped")
+            sig = stop_flag["signal"]
+            if sig is not None:
+                try:
+                    sig_name = signal.Signals(sig).name
+                except Exception:
+                    sig_name = str(sig)
+                self.log(f"colab-relay daemon stopped (signal={sig_name})")
+            else:
+                self.log("colab-relay daemon stopped (unexpected exit)")
 
     def start_daemon(self):
         pid = self.daemon_pid()
@@ -2278,6 +2403,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
             if __package__
             else [sys.executable, os.path.abspath(__file__), "run"]
         )
+        stderr_log = os.path.join(self.state_dir, "daemon_stderr.log")
         if tmux_bin:
             has = subprocess.run(
                 [tmux_bin, "-L", tmux_sock, "has-session", "-t", "=" + tmux_sess],
@@ -2285,7 +2411,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            cmd_str = "exec " + " ".join(f"'{a}'" for a in launch_argv)
+            cmd_str = "exec " + " ".join(f"'{a}'" for a in launch_argv) + f" >>'{stderr_log}' 2>&1"
             place = (
                 ["new-window", "-d", "-t", tmux_sess + ":", "-n", "relay", "-c", self.home, cmd_str]
                 if has.returncode == 0

@@ -428,7 +428,7 @@ def main():
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "colab-relay", "version": "0.1.0"},
+                    "serverInfo": {"name": "colab-relay", "version": "0.1.1"},
                 },
             }
         elif method == "ping":

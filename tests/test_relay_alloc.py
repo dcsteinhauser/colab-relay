@@ -554,6 +554,163 @@ class TestRelayAllocationAndReaper(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(inbox_dir, "escaped.txt")))
         self.assertFalse(os.path.exists(os.path.join(inbox_dir, "artifacts", "evil_link")))
 
+    def test_daemon_loop_survives_run_cycle_exception(self):
+        import signal
+        from unittest.mock import patch
+
+        with open(os.path.join(self.home, "caps"), "w", encoding="utf-8") as f:
+            f.write("POLL_SEC=0\n")
+
+        calls = {"n": 0}
+
+        def flaky_cycle(force_refresh=False):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom ya29.secret_tok_123456")
+            os.kill(os.getpid(), signal.SIGTERM)
+            return {"active_vms": 0, "warm_vms": 0, "held_batches": 0, "live_usage": {"ok": True}}
+
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        orig_sigusr1 = signal.getsignal(signal.SIGUSR1)
+        try:
+            with patch.object(self.relay, "run_cycle", side_effect=flaky_cycle):
+                self.relay.run_daemon_loop()
+        finally:
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
+            signal.signal(signal.SIGUSR1, orig_sigusr1)
+
+        self.assertEqual(calls["n"], 2)
+        with open(self.relay.log_path, encoding="utf-8") as f:
+            log_txt = f.read()
+        self.assertIn("[daemon-error]", log_txt)
+        self.assertIn("boom", log_txt)
+        self.assertNotIn("ya29.", log_txt)
+        self.assertIn("signal=SIGTERM", log_txt)
+
+    def test_probe_handles_rm_timeout_without_losing_offset(self):
+        import io
+        import subprocess
+        import tarfile
+        from unittest.mock import patch
+
+        proj = self.relay.list_projects()[0]
+        b_state = {
+            "project_id": proj["id"],
+            "name": "b_rm_to",
+            "mode": "script",
+            "n_tasks": 1,
+            "tasks": {"0": {"session": "cr_sess", "log_offset": 0, "pulled_results": []}},
+        }
+        tinfo = b_state["tasks"]["0"]
+
+        buf = io.BytesIO()
+        chunk = b"line1\nline2\n"
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("log_chunk.bin")
+            ti.size = len(chunk)
+            tf.addfile(ti, io.BytesIO(chunk))
+        tar_bytes = buf.getvalue()
+
+        def fake_run_colab(args, timeout=120, auth_mode=None, extra_env=None):
+            if args[0] == "exec":
+                payload = {"done": False, "done_info": None, "new_log_bytes": len(chunk), "new_results": [], "has_tar": True, "skipped_mb": 0}
+                return subprocess.CompletedProcess(args, 0, "CR_PROBE_JSON:" + json.dumps(payload) + "\n", "")
+            if args[0] == "download":
+                with open(args[4], "wb") as out_f:
+                    out_f.write(tar_bytes)
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[0] == "rm":
+                raise subprocess.TimeoutExpired(["colab"] + args, 30)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(self.relay, "run_colab", side_effect=fake_run_colab):
+            res = self.relay.probe_and_pull_task(proj, b_state, 0, tinfo, self.relay.load_caps())
+        self.assertTrue(res["has_tar"])
+        self.assertEqual(tinfo["log_offset"], len(chunk))
+        inbox_log = os.path.join(proj["dir"], "inbox", "b_rm_to", "stdout.log")
+        with open(inbox_log, "rb") as f:
+            self.assertEqual(f.read(), chunk)
+        with open(self.relay.log_path, encoding="utf-8") as f:
+            self.assertIn("[probe-rm-warn]", f.read())
+
+    def test_probe_handles_download_timeout_and_corrupt_tar_preserving_offset(self):
+        import subprocess
+        from unittest.mock import patch
+
+        proj = self.relay.list_projects()[0]
+        b_state = {
+            "project_id": proj["id"],
+            "name": "b_dl_err",
+            "mode": "script",
+            "n_tasks": 1,
+            "tasks": {"0": {"session": "cr_sess", "log_offset": 42, "pulled_results": []}},
+        }
+        tinfo = b_state["tasks"]["0"]
+
+        def fake_dl_timeout(args, timeout=120, auth_mode=None, extra_env=None):
+            if args[0] == "exec":
+                payload = {"done": False, "done_info": None, "new_log_bytes": 10, "new_results": [], "has_tar": True, "skipped_mb": 0}
+                return subprocess.CompletedProcess(args, 0, "CR_PROBE_JSON:" + json.dumps(payload) + "\n", "")
+            if args[0] == "download":
+                raise subprocess.TimeoutExpired(["colab"] + args, 180)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(self.relay, "run_colab", side_effect=fake_dl_timeout):
+            res = self.relay.probe_and_pull_task(proj, b_state, 0, tinfo, self.relay.load_caps())
+        self.assertIn("transient_error", res)
+        self.assertEqual(tinfo["log_offset"], 42)
+
+        def fake_corrupt_tar(args, timeout=120, auth_mode=None, extra_env=None):
+            if args[0] == "exec":
+                payload = {"done": False, "done_info": None, "new_log_bytes": 10, "new_results": [], "has_tar": True, "skipped_mb": 0}
+                return subprocess.CompletedProcess(args, 0, "CR_PROBE_JSON:" + json.dumps(payload) + "\n", "")
+            if args[0] == "download":
+                with open(args[4], "wb") as out_f:
+                    out_f.write(b"not-a-valid-gzip-tarball")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(self.relay, "run_colab", side_effect=fake_corrupt_tar):
+            res2 = self.relay.probe_and_pull_task(proj, b_state, 0, tinfo, self.relay.load_caps())
+        self.assertIn("transient_error", res2)
+        self.assertEqual(tinfo["log_offset"], 42)
+        self.assertFalse(os.path.exists(os.path.join(proj["dir"], "inbox", "b_dl_err", "stdout.log")))
+
+    def test_probe_force_pull_artifacts_on_timeout(self):
+        import subprocess
+        from unittest.mock import patch
+
+        proj = self.relay.list_projects()[0]
+        outbox = os.path.join(proj["dir"], "outbox")
+        os.makedirs(outbox, exist_ok=True)
+        with open(os.path.join(outbox, "b_fp.json"), "w", encoding="utf-8") as f:
+            json.dump({"mode": "script", "pull_globs": ["ckpts/**"]}, f)
+        b_state = {
+            "project_id": proj["id"],
+            "name": "b_fp",
+            "mode": "script",
+            "n_tasks": 1,
+            "tasks": {"0": {"session": "cr_sess", "log_offset": 0, "pulled_results": []}},
+        }
+        tinfo = b_state["tasks"]["0"]
+        captured = {"code": ""}
+
+        def fake_exec(args, timeout=120, auth_mode=None, extra_env=None):
+            if args[0] == "exec":
+                fpath = args[args.index("-f") + 1]
+                with open(fpath, encoding="utf-8") as pf:
+                    captured["code"] = pf.read()
+                payload = {"done": False, "done_info": None, "new_log_bytes": 0, "new_results": [], "has_tar": False, "skipped_mb": 0, "synced_artifacts": True}
+                return subprocess.CompletedProcess(args, 0, "CR_PROBE_JSON:" + json.dumps(payload) + "\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(self.relay, "run_colab", side_effect=fake_exec):
+            self.relay.probe_and_pull_task(proj, b_state, 0, tinfo, self.relay.load_caps(), force_pull_artifacts=True)
+        self.assertIn("want_artifacts_now = True", captured["code"])
+        self.assertGreater(tinfo.get("last_art_sync_ts", 0), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

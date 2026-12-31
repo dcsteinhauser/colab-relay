@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "colab-relay"
-version = "0.1.0"
+version = "0.1.1"
 description = "Headless Google Colab GPU/TPU compute relay with Compute Unit caps, MCP server, and Antigravity plugin."
 readme = "README.md"
 license = { text = "MIT" }

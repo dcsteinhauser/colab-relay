@@ -49,6 +49,9 @@ SECRETS_ENV_WHITELIST=HF_TOKEN,HUGGING_FACE_HUB_TOKEN,WANDB_API_KEY
 # Max artifact tarball size (MB) auto-downloaded into inbox/<batch>/artifacts/.
 MAX_ARTIFACT_MB=250
 
+# Periodic artifact sync interval (seconds) during long-running jobs (0 to disable).
+ARTIFACT_SYNC_INTERVAL_SEC=900
+
 # Auth strategy passed to `colab --auth <oauth2|adc>`.
 AUTH_MODE=oauth2
 
