@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="crRelayGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFB347"/>
+      <stop offset="100%" stop-color="#E06D1F"/>
+    </linearGradient>
+    <linearGradient id="crChipBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#272A30"/>
+      <stop offset="100%" stop-color="#17191D"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded outer tile with ~10% transparent margin -->
+  <rect x="13" y="13" width="102" height="102" rx="22" fill="url(#crChipBg)" stroke="url(#crRelayGrad)" stroke-width="4.5"/>
+  <!-- Compute chip pins -->
+  <g stroke="url(#crRelayGrad)" stroke-width="4" stroke-linecap="round">
+    <line x1="48" y1="28" x2="48" y2="38"/>
+    <line x1="64" y1="28" x2="64" y2="38"/>
+    <line x1="80" y1="28" x2="80" y2="38"/>
+    <line x1="48" y1="90" x2="48" y2="100"/>
+    <line x1="64" y1="90" x2="64" y2="100"/>
+    <line x1="80" y1="90" x2="80" y2="100"/>
+    <line x1="28" y1="50" x2="38" y2="50"/>
+    <line x1="28" y1="64" x2="38" y2="64"/>
+    <line x1="28" y1="78" x2="38" y2="78"/>
+    <line x1="90" y1="50" x2="100" y2="50"/>
+    <line x1="90" y1="64" x2="100" y2="64"/>
+    <line x1="90" y1="78" x2="100" y2="78"/>
+  </g>
+  <!-- Central relay chip frame -->
+  <rect x="38" y="38" width="52" height="52" rx="11" fill="#1E2126" stroke="#F6F7F9" stroke-width="4"/>
+  <!-- Bidirectional relay arrows -->
+  <path d="M55 76 L55 52 M48 59 L55 51 L62 59" fill="none" stroke="#5CE696" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M73 52 L73 76 M66 69 L73 77 L80 69" fill="none" stroke="#FFB347" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

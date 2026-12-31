@@ -1,0 +1,58 @@
+# colab-relay global caps (lives in ~/colab-relay/caps, outside agent workspaces).
+# Bounds the sum across ALL linked projects + default MCP workspace.
+
+# Minimum live account Compute Units balance required to start new paid GPU/TPU batches.
+# Protects your monthly 1,000 CU pool from hitting 0 unexpectedly. Set to 0 to disable.
+MIN_ACCOUNT_CU_RESERVE=150
+
+# Maximum conservative CU bound (tasks * walltime_h * est_cu_rate) for a single batch.
+MAX_BATCH_CU=80
+
+# Rolling 24-hour and 30-day relay CU caps (consumed + reserved by currently running batches).
+MAX_DAY_CU=150
+MAX_ROLLING_30D_CU=800
+
+# Maximum concurrent Colab VMs managed by colab-relay across all projects.
+MAX_CONCURRENT_VMS=2
+
+# Maximum walltime per task (HH:MM:SS). Tasks exceeding TIME are killed, partial logs pulled, and VM stopped.
+MAX_TIME=12:00:00
+
+# Comma-separated allowlist of accelerators (CPU, T4, L4, G4, A100, H100, V5E1, V6E1).
+# H100 (~30 CU/hr) is omitted by default; add H100 explicitly when needed.
+ALLOWED_ACCELERATORS=CPU,T4,L4,G4,A100,V5E1,V6E1
+
+# Block fallback candidates with a higher CU/hr rate than the requested accelerator.
+# When 0 (default), requesting L4 sticks to L4 (or same/lower-tier fallbacks like T4)
+# and never escalates to G4/A100/H100 on capacity errors. Set to 1 to allow upward fallback.
+ALLOW_HIGHER_TIER_FALLBACK=0
+
+# Default accelerator when a batch sets GPU=1 or GPU=DEFAULT without naming a model.
+DEFAULT_GPU=L4
+
+# Warm-pool TTL bounds (seconds). Default is ephemeral (0 = immediate `colab stop` when batch ends).
+# Batches may opt into KEEP_WARM_SEC for rapid iteration loops, capped at MAX_IDLE_TTL_SEC.
+DEFAULT_IDLE_TTL_SEC=0
+MAX_IDLE_TTL_SEC=900
+
+# Daemon poll interval in seconds (active) and live API refresh interval when completely idle.
+POLL_SEC=30
+IDLE_API_REFRESH_SEC=300
+
+# Max spaced launch attempts (exponential backoff 30s -> 60s -> 120s -> 240s -> 300s) before
+# parking a batch in HELD_CAPACITY so /tun/m/assign is never spammed overnight.
+MAX_LAUNCH_ATTEMPTS=12
+
+# Whitelisted secret env var names loaded from ~/colab-relay/secrets.env (chmod 600) into remote workers.
+SECRETS_ENV_WHITELIST=HF_TOKEN,HUGGING_FACE_HUB_TOKEN,WANDB_API_KEY
+
+# Max artifact tarball size (MB) auto-downloaded into inbox/<batch>/artifacts/.
+MAX_ARTIFACT_MB=250
+
+# Auth strategy passed to `colab --auth <oauth2|adc>`.
+AUTH_MODE=oauth2
+
+# Optional GCP project ID with `colaboratory.googleapis.com` enabled.
+# When set, colab-relay allocates VMs via the async Public API (POST /v1beta/runtimes + :wait polling)
+# instead of the synchronous 30s-capped POST /tun/m/assign, returning structured errors (NO_RUNTIMES).
+# PUBLIC_API_PROJECT=your-gcp-project-id

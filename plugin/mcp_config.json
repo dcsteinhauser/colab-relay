@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "colab-relay": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/colab_relay_mcp.py"
+      ]
+    }
+  }
+}

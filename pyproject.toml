@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "colab-relay"
+version = "0.1.0"
+description = "Headless Google Colab GPU/TPU compute relay with Compute Unit caps, MCP server, and Antigravity plugin."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Daniel Steinhauser" }]
+keywords = ["google-colab", "gpu", "tpu", "mcp", "compute-relay", "antigravity"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/dcsteinhauser/colab-relay"
+Repository = "https://github.com/dcsteinhauser/colab-relay"
+
+[project.scripts]
+colab-relay = "colab_relay.relay:main"
+colab-relay-mcp = "colab_relay.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/colab_relay"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/plugin",
+    "/tests",
+    "/LICENSE",
+    "/README.md",
+    "/SECURITY.md",
+    "/pyproject.toml",
+]

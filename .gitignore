@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store
+macos-app/icon.icns
+macos-app/icon-1024.png
+macos-app/icon.iconset/
+*.app/
+
+# Relay runtime state, secrets, and local configs (never commit!)
+caps
+secrets.env
+.env
+.env.*
+state/
+projects/
+jobs/
+.colab_relay/
+*.bak-*
