@@ -370,7 +370,7 @@ class Relay:
             "MAX_BATCH_CU": float(raw.get("MAX_BATCH_CU", "80")),
             "MAX_DAY_CU": float(raw.get("MAX_DAY_CU", "150")),
             "MAX_ROLLING_30D_CU": float(raw.get("MAX_ROLLING_30D_CU", "800")),
-            "MAX_CONCURRENT_VMS": int(raw.get("MAX_CONCURRENT_VMS", "2")),
+            "MAX_CONCURRENT_VMS": int(raw.get("MAX_CONCURRENT_VMS", "1")),
             "MAX_TIME": raw.get("MAX_TIME", "12:00:00"),
             "MAX_TIME_SEC": parse_hms(raw.get("MAX_TIME", "12:00:00")),
             "ALLOWED_ACCELERATORS": allowed,
@@ -757,7 +757,7 @@ class Relay:
         now_ts = now_ts or time.time()
         consumed, reserved, vms = 0.0, 0.0, 0
         for b_key, b in rstate.get("batches", {}).items():
-            if b_key == exclude_batch_key or b["state"] != "RUNNING":
+            if b_key == exclude_batch_key or b["state"] not in ("RUNNING", "QUEUED"):
                 continue
             rate = cu_rate_for(b["accelerator"], b.get("high_mem", False))
             wall_h = b["walltime_sec"] / 3600.0
@@ -1792,12 +1792,19 @@ print("CR_PROBE_JSON:" + json.dumps({{
             else:
                 consumed_cu += tinfo.get("used_cu", 0.0)
 
-        started_ts = b_state.get("started_ts") or b_state.get("submitted_ts", now_ts)
-        end_ref = b_state.get("ended_ts") or now_ts
-        elapsed_s = max(0.0, end_ref - started_ts)
+        if b_state["state"] == "QUEUED" and not b_state.get("started_ts"):
+            elapsed_s = 0.0
+        else:
+            started_ts = b_state.get("started_ts") or b_state.get("submitted_ts", now_ts)
+            end_ref = b_state.get("ended_ts") or now_ts
+            elapsed_s = max(0.0, end_ref - started_ts)
 
         lines = [
             f"STATE={b_state['state']}",
+        ]
+        if b_state["state"] == "QUEUED" and b_state.get("queue_pos"):
+            lines.append(f"QUEUE_POS={b_state['queue_pos']}")
+        lines.extend([
             f"MODE={b_state['mode']}",
             f"PROJECT={b_state['project_id']}",
             f"BATCH={b_state['name']}",
@@ -1814,7 +1821,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
             f"USED_CU={consumed_cu:.3f}",
             f"REASON={b_state.get('reason', '')}",
             f"UPDATED={now_iso()}",
-        ]
+        ])
         atomic_write(os.path.join(inbox_dir, "STATUS"), "\n".join(lines) + "\n")
         if err_samples:
             atomic_write(os.path.join(inbox_dir, "FAIL_SAMPLE.txt"), "\n\n".join(err_samples) + "\n")
@@ -1851,7 +1858,10 @@ print("CR_PROBE_JSON:" + json.dumps({{
             force_refresh
             or has_new_outbox
             or bool(warm_pool)
-            or any(b["state"] == "RUNNING" or b["state"].startswith("HELD_") for b in rstate["batches"].values())
+            or any(
+                b["state"] in ("RUNNING", "QUEUED") or b["state"].startswith("HELD_")
+                for b in rstate["batches"].values()
+            )
         )
         # In test mode (custom COLAB_BIN), always fetch fresh mock state directly.
         if os.environ.get("COLAB_BIN"):
@@ -1868,10 +1878,15 @@ print("CR_PROBE_JSON:" + json.dumps({{
             cancel_file = os.path.join(proj["dir"], "outbox", f"{b_state['name']}.cancel")
             is_cancelled = os.path.isfile(cancel_file)
 
-            if b_state["state"].startswith("HELD_") and is_cancelled:
+            if (b_state["state"].startswith("HELD_") or b_state["state"] == "QUEUED") and is_cancelled:
+                prev_st = b_state["state"]
+                for tinfo in b_state.get("tasks", {}).values():
+                    if tinfo["state"] == "PENDING":
+                        tinfo["state"] = "CANCELLED"
                 b_state["state"] = "CANCELLED"
                 b_state["ended_ts"] = now_ts
-                b_state["reason"] = "Cancelled while held"
+                b_state["queue_pos"] = None
+                b_state["reason"] = "Cancelled while queued" if prev_st == "QUEUED" else "Cancelled while held"
                 os.unlink(cancel_file)
                 ok_cnt, _, used_cu = self.write_batch_status(proj, b_state, now_ts)
                 self.append_event(proj["id"], proj["dir"], b_state["name"], "CANCELLED", ok_cnt, b_state["n_configs"], used_cu)
@@ -1966,74 +1981,85 @@ print("CR_PROBE_JSON:" + json.dumps({{
             else:
                 self.write_batch_status(proj, b_state, now_ts)
 
-        # 2. Discover new outbox/<name>.batch files
+        # 2. Discover new outbox/<name>.batch files in chronological mtime order across projects
+        new_batch_files = []
         for pid, proj in projects.items():
             outbox = os.path.join(proj["dir"], "outbox")
             if not os.path.isdir(outbox):
                 continue
-            for bf in sorted(glob.glob(os.path.join(outbox, "*.batch"))):
+            for bf in glob.glob(os.path.join(outbox, "*.batch")):
                 bname = os.path.basename(bf)[: -len(".batch")]
-                b_key = f"{pid}/{bname}"
-                if b_key in rstate["batches"]:
+                if f"{pid}/{bname}" in rstate["batches"]:
                     continue
                 try:
-                    meta = self.parse_batch_descriptor(proj, bname, caps)
-                    meta["state"] = "HELD_CAP"
-                    meta["submitted_ts"] = now_ts
-                    meta["reason"] = "Queued for admission"
-                    meta["tasks"] = {
-                        str(t): {
-                            "state": "PENDING",
-                            "log_offset": 0,
-                            "pulled_results": [],
-                            "launch_attempts": 0,
-                            "next_retry_ts": 0.0,
-                        }
-                        for t in range(meta["n_tasks"])
+                    mtime = os.path.getmtime(bf)
+                except OSError:
+                    mtime = now_ts
+                new_batch_files.append((mtime, pid, bname, proj, bf))
+        new_batch_files.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        for disc_idx, (_, pid, bname, proj, _) in enumerate(new_batch_files):
+            b_key = f"{pid}/{bname}"
+            disc_ts = now_ts + disc_idx * 1e-3
+            try:
+                meta = self.parse_batch_descriptor(proj, bname, caps)
+                meta["state"] = "HELD_CAP"
+                meta["submitted_ts"] = disc_ts
+                meta["reason"] = "Queued for admission"
+                meta["tasks"] = {
+                    str(t): {
+                        "state": "PENDING",
+                        "log_offset": 0,
+                        "pulled_results": [],
+                        "launch_attempts": 0,
+                        "next_retry_ts": 0.0,
                     }
-                    rstate["batches"][b_key] = meta
-                    self.write_batch_status(proj, meta, now_ts)
-                    fb_desc = ",".join(
-                        f"{c['accelerator']}{':hm' if c.get('high_mem') else ''}" for c in meta.get("candidates", [])[1:]
-                    )
-                    fb_note = f", fallback=[{fb_desc}]" if fb_desc else ""
+                    for t in range(meta["n_tasks"])
+                }
+                rstate["batches"][b_key] = meta
+                self.write_batch_status(proj, meta, now_ts)
+                fb_desc = ",".join(
+                    f"{c['accelerator']}{':hm' if c.get('high_mem') else ''}" for c in meta.get("candidates", [])[1:]
+                )
+                fb_note = f", fallback=[{fb_desc}]" if fb_desc else ""
+                self.log(
+                    f"Discovered batch {b_key} ({meta['mode']}, {meta['accelerator']}{fb_note}, "
+                    f"mount_drive={meta['mount_drive']}, bound={meta['bound_cu']:.2f} CU)",
+                    proj["dir"],
+                )
+                if meta.get("dropped_fallbacks"):
                     self.log(
-                        f"Discovered batch {b_key} ({meta['mode']}, {meta['accelerator']}{fb_note}, "
-                        f"mount_drive={meta['mount_drive']}, bound={meta['bound_cu']:.2f} CU)",
+                        f"[gpu-fallback] {b_key}: dropped higher-tier fallback(s) "
+                        f"[{', '.join(meta['dropped_fallbacks'])}] "
+                        f"(ALLOW_HIGHER_TIER_FALLBACK=0; sticking to <= {meta['requested_accelerator']})",
                         proj["dir"],
                     )
-                    if meta.get("dropped_fallbacks"):
-                        self.log(
-                            f"[gpu-fallback] {b_key}: dropped higher-tier fallback(s) "
-                            f"[{', '.join(meta['dropped_fallbacks'])}] "
-                            f"(ALLOW_HIGHER_TIER_FALLBACK=0; sticking to <= {meta['requested_accelerator']})",
-                            proj["dir"],
-                        )
-                except Exception as e:
-                    bad_meta = {
-                        "project_id": pid,
-                        "name": bname,
-                        "mode": "configs",
-                        "state": "FAILED",
-                        "requested_accelerator": "CPU",
-                        "accelerator": "CPU",
-                        "n_tasks": 0,
-                        "n_configs": 0,
-                        "bound_cu": 0.0,
-                        "submitted_ts": now_ts,
-                        "ended_ts": now_ts,
-                        "reason": f"Invalid descriptor: {e}",
-                        "tasks": {},
-                    }
-                    rstate["batches"][b_key] = bad_meta
-                    self.write_batch_status(proj, bad_meta, now_ts)
-                    self.log(f"Rejected malformed batch {b_key}: {e}", proj["dir"])
+            except Exception as e:
+                bad_meta = {
+                    "project_id": pid,
+                    "name": bname,
+                    "mode": "configs",
+                    "state": "FAILED",
+                    "requested_accelerator": "CPU",
+                    "accelerator": "CPU",
+                    "n_tasks": 0,
+                    "n_configs": 0,
+                    "bound_cu": 0.0,
+                    "submitted_ts": disc_ts,
+                    "ended_ts": now_ts,
+                    "reason": f"Invalid descriptor: {e}",
+                    "tasks": {},
+                }
+                rstate["batches"][b_key] = bad_meta
+                self.write_batch_status(proj, bad_meta, now_ts)
+                self.log(f"Rejected malformed batch {b_key}: {e}", proj["dir"])
 
         # Count external sessions from current snapshot before launching
         ext_sessions_now = sum(1 for s in (live_sessions or []) if not s["name"].startswith("cr_"))
 
-        # 3. Admit HELD_CAP batches & start PENDING tasks up to VM concurrency limits
+        # 3. Admit HELD_CAP batches into QUEUED & launch PENDING tasks FIFO up to VM concurrency limits
         day_hist, month_hist = self.ledger_totals(now_ts)
+        slot_limit_hit_at = None
         for b_key, b_state in sorted(rstate["batches"].items(), key=lambda kv: kv[1].get("submitted_ts", 0)):
             proj = projects.get(b_state["project_id"])
             if not proj:
@@ -2084,26 +2110,59 @@ print("CR_PROBE_JSON:" + json.dumps({{
                 b_state["hw_kind"] = cand0["hw_kind"]
                 b_state["high_mem"] = bool(cand0.get("high_mem", False))
                 b_state["bound_cu"] = bound0
-                b_state["state"] = "RUNNING"
-                b_state["started_ts"] = now_ts
-                b_state["reason"] = ""
+                b_state["state"] = "QUEUED"
+                b_state["reason"] = "Queued for available VM slot"
 
-            if b_state["state"] == "RUNNING":
+            if b_state["state"] in ("QUEUED", "RUNNING"):
                 act_cons_other, act_res_other, _ = self.compute_active_usage(rstate, now_ts, exclude_batch_key=b_key)
                 _, _, active_vms = self.compute_active_usage(rstate, now_ts)
                 batch_running = sum(1 for t in b_state["tasks"].values() if t["state"] == "RUNNING")
+                live_total_now = (
+                    max(active_vms + ext_sessions_now, len(live_sessions))
+                    if live_sessions is not None
+                    else (active_vms + ext_sessions_now)
+                )
 
                 for t_str, tinfo in sorted(b_state["tasks"].items(), key=lambda kv: int(kv[0])):
                     if tinfo["state"] != "PENDING":
                         continue
                     if active_vms >= caps["MAX_CONCURRENT_VMS"] or batch_running >= b_state["throttle"]:
+                        if batch_running == 0:
+                            b_state["state"] = "QUEUED"
+                            b_state["reason"] = (
+                                f"Queued (waiting for active VM slot; {active_vms}/{caps['MAX_CONCURRENT_VMS']} in use)"
+                            )
                         break
+
+                    # Slot-aware HTTP 412 wait: do not hammer Google or burn launch_attempts until a live session ends
+                    if slot_limit_hit_at is not None and live_total_now >= slot_limit_hit_at:
+                        tinfo["wait_for_session_drop_from"] = slot_limit_hit_at
+                        tinfo["next_retry_ts"] = 0.0
+                        if batch_running == 0:
+                            b_state["state"] = "QUEUED"
+                        b_state["reason"] = (
+                            f"Queued (waiting for {live_total_now} active Colab session(s) to finish; HTTP 412 slot limit)"
+                        )
+                        break
+
+                    wait_drop = int(tinfo.get("wait_for_session_drop_from") or 0)
+                    if wait_drop > 0:
+                        if live_total_now >= wait_drop:
+                            if batch_running == 0:
+                                b_state["state"] = "QUEUED"
+                            b_state["reason"] = (
+                                f"Queued (waiting for {live_total_now} active Colab session(s) to finish; HTTP 412 slot limit)"
+                            )
+                            break
+                        tinfo["wait_for_session_drop_from"] = 0
 
                     # Fix #3: Honor exponential retry backoff timer without hammering /tun/m/assign!
                     next_retry = float(tinfo.get("next_retry_ts", 0.0))
                     if now_ts < next_retry:
                         wait_left = int(max(1, round(next_retry - now_ts)))
                         prev_msg = tinfo.get("last_launch_error", "Allocation backoff")
+                        if batch_running == 0:
+                            b_state["state"] = "QUEUED"
                         b_state["reason"] = f"{prev_msg} (next retry in {wait_left}s)"
                         continue
 
@@ -2129,6 +2188,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
                             if not ok_drv:
                                 self.stop_vm(sess_name, reason="Headless Drive mount unsupported on fresh VM (dfs_ephemeral)")
                                 b_state["state"] = "HELD_DRIVE_AUTH"
+                                b_state["queue_pos"] = None
                                 b_state["reason"] = (
                                     "Colab dfs_ephemeral requires browser UI consent per fresh VM; "
                                     "resubmit with mount_drive=False + pull_globs + secrets.env. " + drv_msg[:140]
@@ -2142,10 +2202,15 @@ print("CR_PROBE_JSON:" + json.dumps({{
                         tinfo["drive_mounted"] = drive_mounted
                         tinfo["started_ts"] = time.time()
                         tinfo["next_retry_ts"] = 0.0
+                        tinfo["wait_for_session_drop_from"] = 0
                         tinfo["last_launch_error"] = ""
+                        b_state["state"] = "RUNNING"
+                        b_state["started_ts"] = b_state.get("started_ts") or tinfo["started_ts"]
+                        b_state["queue_pos"] = None
                         b_state["reason"] = ""
                         active_vms += 1
                         batch_running += 1
+                        live_total_now = max(live_total_now + 1, active_vms + ext_sessions_now)
                         self.log(
                             f"Launched {b_key} task {task_id} on VM '{sess_name}' ({b_state['accelerator']}, high_mem={b_state.get('high_mem', False)})",
                             proj["dir"],
@@ -2154,26 +2219,49 @@ print("CR_PROBE_JSON:" + json.dumps({{
                         vms_mutated = True
                         if af.kind == "RATE_LIMITED":
                             b_state["state"] = "HELD_RATE_LIMIT"
+                            b_state["queue_pos"] = None
                             b_state["reason"] = f"{af.detail} — automatic retries halted to protect account."
                             self.log(f"[circuit-breaker] {b_key} paused: {b_state['reason']}", proj["dir"])
                             break
+
+                        if af.kind == "HTTP_412":
+                            cur_live = live_total_now
+                            if cur_live == 0:
+                                refreshed_sess, _ = self.fetch_live_sessions()
+                                if refreshed_sess is not None:
+                                    live_sessions = refreshed_sess
+                                    ext_sessions_now = sum(1 for s in live_sessions if not s["name"].startswith("cr_"))
+                                    cur_live = max(active_vms + ext_sessions_now, len(live_sessions))
+                                    live_total_now = cur_live
+                            if cur_live > 0:
+                                tinfo["wait_for_session_drop_from"] = cur_live
+                                tinfo["next_retry_ts"] = 0.0
+                                tinfo["last_launch_error"] = ""
+                                slot_limit_hit_at = cur_live
+                                if batch_running == 0:
+                                    b_state["state"] = "QUEUED"
+                                b_state["reason"] = (
+                                    f"Queued (waiting for {cur_live} active Colab session(s) to finish; HTTP 412 slot limit)"
+                                )
+                                self.log(f"[slot-wait] {b_key} task {task_id}: {b_state['reason']}", proj["dir"])
+                                break
 
                         attempts = int(tinfo.get("launch_attempts", 0)) + 1
                         tinfo["launch_attempts"] = attempts
                         max_att = caps["MAX_LAUNCH_ATTEMPTS"]
                         if max_att > 0 and attempts >= max_att:
                             b_state["state"] = "HELD_CAPACITY"
+                            b_state["queue_pos"] = None
                             b_state["reason"] = f"Paused after {attempts} spaced allocation attempts ({af.detail}). Cancel or resubmit later."
                             self.log(f"[backoff-cap] {b_key} moved to HELD_CAPACITY after {attempts} attempts: {af.detail}", proj["dir"])
                             break
 
                         delay = min(300, 30 * (2 ** min(attempts - 1, 4)))
                         tinfo["next_retry_ts"] = time.time() + delay
-                        if af.kind == "HTTP_412" and ext_sessions_now > 0:
-                            base_msg = f"Waiting for {ext_sessions_now} external Colab session(s) to finish (HTTP 412 session limit; attempt {attempts}/{max_att})"
-                        else:
-                            base_msg = f"Allocation deferred: {af.detail} (attempt {attempts}/{max_att})"
+                        base_msg = f"Allocation deferred: {af.detail} (attempt {attempts}/{max_att})"
                         tinfo["last_launch_error"] = base_msg
+                        if batch_running == 0:
+                            b_state["state"] = "QUEUED"
                         b_state["reason"] = f"{base_msg} (next retry in {delay}s)"
                         self.log(f"{b_key} task {task_id}: {b_state['reason']}", proj["dir"])
                         break
@@ -2187,10 +2275,24 @@ print("CR_PROBE_JSON:" + json.dumps({{
                         tinfo["next_retry_ts"] = time.time() + delay
                         base_msg = f"VM launch error (attempt {attempts}): {str(e)[:200]}"
                         tinfo["last_launch_error"] = base_msg
+                        if batch_running == 0:
+                            b_state["state"] = "QUEUED"
                         b_state["reason"] = f"{base_msg} (next retry in {delay}s)"
                         self.log(f"Failed launching {b_key} task {task_id}: {e} (backoff {delay}s)", proj["dir"])
                         break
                 self.write_batch_status(proj, b_state, now_ts)
+
+        # Assign 1-based FIFO queue positions to all QUEUED batches and refresh their STATUS files
+        q_pos = 0
+        for b_key, b_state in sorted(rstate["batches"].items(), key=lambda kv: kv[1].get("submitted_ts", 0)):
+            proj = projects.get(b_state["project_id"])
+            if b_state["state"] == "QUEUED":
+                q_pos += 1
+                b_state["queue_pos"] = q_pos
+                if proj:
+                    self.write_batch_status(proj, b_state, now_ts)
+            elif b_state.get("queue_pos") is not None:
+                b_state["queue_pos"] = None
 
         # 4. Expire idle warm-pool VMs past TTL
         now_end = time.time()
@@ -2244,6 +2346,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
         bal_str = f"{live_usage['balance']:.2f}" if live_usage.get("balance") is not None else "UNKNOWN"
         rate_str = f"{live_usage['rate_hr']:.2f}" if live_usage.get("rate_hr") is not None else "UNKNOWN"
         held_cnt = sum(1 for b in rstate["batches"].values() if b["state"].startswith("HELD_"))
+        queued_cnt = sum(1 for b in rstate["batches"].values() if b["state"] == "QUEUED")
         egpus_str = ",".join(live_usage.get("eligible_gpus") or []) or "UNKNOWN"
         etpus_str = ",".join(live_usage.get("eligible_tpus") or []) or "UNKNOWN"
         loaded_secrets = sorted(self.load_secrets(caps).keys())
@@ -2265,6 +2368,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
             f"WARM_POOL_VMS={len(warm_pool)}",
             f"EXTERNAL_COLAB_SESSIONS={external_sessions}",
             f"MAX_CONCURRENT_VMS={caps['MAX_CONCURRENT_VMS']}",
+            f"QUEUED_BATCHES={queued_cnt}",
             f"HELD_BATCHES={held_cnt}",
             f"ALLOWED_ACCELERATORS={','.join(sorted(caps['ALLOWED_ACCELERATORS']))}",
             f"ALLOW_HIGHER_TIER_FALLBACK={1 if caps.get('ALLOW_HIGHER_TIER_FALLBACK') else 0}",
@@ -2295,6 +2399,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
         return {
             "active_vms": active_vms,
             "warm_vms": len(warm_pool),
+            "queued_batches": queued_cnt,
             "held_batches": held_cnt,
             "live_usage": live_usage,
         }
@@ -2362,7 +2467,12 @@ print("CR_PROBE_JSON:" + json.dumps({{
                 woke["woke"] = False
                 try:
                     summary = self.run_cycle(force_refresh=force_ref)
-                    need_awake = (summary["active_vms"] > 0) or (summary["warm_vms"] > 0) or (summary["held_batches"] > 0)
+                    need_awake = (
+                        (summary["active_vms"] > 0)
+                        or (summary["warm_vms"] > 0)
+                        or (summary.get("queued_batches", 0) > 0)
+                        or (summary["held_batches"] > 0)
+                    )
                     if need_awake and caff_proc is None and shutil.which("caffeinate"):
                         caff_proc = subprocess.Popen(["caffeinate", "-i"], stdin=subprocess.DEVNULL)
                     elif not need_awake and caff_proc is not None:
@@ -2471,14 +2581,15 @@ print("CR_PROBE_JSON:" + json.dumps({{
                     continue
                 if project_id and b["project_id"] != project_id:
                     continue
-                if b["state"] in ("HELD_CAPACITY", "HELD_RATE_LIMIT", "HELD_DRIVE_AUTH", "HELD_CAP", "RUNNING"):
-                    if b["state"] != "RUNNING":
+                if b["state"] in ("HELD_CAPACITY", "HELD_RATE_LIMIT", "HELD_DRIVE_AUTH", "HELD_CAP", "QUEUED", "RUNNING"):
+                    if b["state"] not in ("RUNNING", "QUEUED"):
                         b["state"] = "HELD_CAP"
                     b["reason"] = "Manual retry requested"
                     for tinfo in b.get("tasks", {}).values():
                         if tinfo["state"] == "PENDING":
                             tinfo["launch_attempts"] = 0
                             tinfo["next_retry_ts"] = 0.0
+                            tinfo["wait_for_session_drop_from"] = 0
                             tinfo["last_launch_error"] = ""
                     matched.append(b_key)
             atomic_write_json(self.runtime_state_path, rstate)
@@ -2521,7 +2632,7 @@ print("CR_PROBE_JSON:" + json.dumps({{
         def _serialize_batch(b, is_terminal):
             ref_ts = b.get("ended_ts") or b.get("submitted_ts") or now_ts
             age_h = round(max(0.0, (now_ts - float(ref_ts)) / 3600.0), 2)
-            return {
+            out = {
                 "project_id": b["project_id"],
                 "name": b["name"],
                 "mode": b.get("mode", "configs"),
@@ -2535,16 +2646,24 @@ print("CR_PROBE_JSON:" + json.dumps({{
                 "age_hours": age_h,
                 "stale": bool(is_terminal and age_h >= 24.0),
             }
+            if b.get("state") == "QUEUED" and b.get("queue_pos"):
+                out["queue_position"] = int(b["queue_pos"])
+            return out
 
         active_raw = []
         terminal_raw = []
         for b in rstate.get("batches", {}).values():
-            if b.get("state") == "RUNNING" or str(b.get("state", "")).startswith("HELD_"):
+            if b.get("state") in ("RUNNING", "QUEUED") or str(b.get("state", "")).startswith("HELD_"):
                 active_raw.append(b)
             else:
                 terminal_raw.append(b)
 
-        active_raw.sort(key=lambda b: b.get("submitted_ts", 0), reverse=True)
+        def _active_sort_key(b):
+            st = b.get("state", "")
+            rank = 0 if st == "RUNNING" else (1 if st == "QUEUED" else 2)
+            return (rank, b.get("submitted_ts", 0))
+
+        active_raw.sort(key=_active_sort_key)
         terminal_raw.sort(key=lambda b: b.get("ended_ts") or b.get("submitted_ts") or 0, reverse=True)
 
         active_batches = [_serialize_batch(b, False) for b in active_raw]

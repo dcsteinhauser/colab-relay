@@ -214,9 +214,15 @@ struct Snapshot {
         var list: [BatchSummary] = []
         for (key, b) in batches.sorted(by: { $0.key < $1.key }) {
             let st = (b["state"] as? String) ?? ""
-            if st == "RUNNING" || st.hasPrefix("HELD_") {
+            if st == "RUNNING" || st == "QUEUED" || st.hasPrefix("HELD_") {
                 let hw = (b["accelerator"] as? String) ?? "GPU"
-                list.append(BatchSummary(label: "\(key) [\(hw) · \(st)]", state: st))
+                let stLabel: String
+                if st == "QUEUED", let qpos = b["queue_pos"] as? Int {
+                    stLabel = "QUEUED #\(qpos)"
+                } else {
+                    stLabel = st
+                }
+                list.append(BatchSummary(label: "\(key) [\(hw) · \(stLabel)]", state: st))
             }
         }
         return list
@@ -277,9 +283,9 @@ func since(_ date: Date) -> String {
 
 func batchFooterText(_ batches: [BatchSummary]) -> String {
     switch batches.count {
-    case 0: return "No active or held batches on Colab"
-    case 1: return "1 active/held batch: \(batches[0].label)"
-    default: return "\(batches.count) active/held batches on Colab"
+    case 0: return "No active, queued, or held batches on Colab"
+    case 1: return "1 active/queued batch: \(batches[0].label)"
+    default: return "\(batches.count) active/queued/held batches on Colab"
     }
 }
 
@@ -468,7 +474,7 @@ final class Model: ObservableObject {
         let active = Int(l["ACTIVE_RELAY_VMS"] ?? "0") ?? 0
         let warm = Int(l["WARM_POOL_VMS"] ?? "0") ?? 0
         let ext = Int(l["EXTERNAL_COLAB_SESSIONS"] ?? "0") ?? 0
-        let maxVMs = l["MAX_CONCURRENT_VMS"] ?? "2"
+        let maxVMs = l["MAX_CONCURRENT_VMS"] ?? "1"
         let used30 = l["RELAY_30D_CONSUMED_CU"] ?? "0.00"
         let cap30 = l["MAX_ROLLING_30D_CU"] ?? "800.0"
 

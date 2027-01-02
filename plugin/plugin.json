@@ -1,7 +1,7 @@
 {
   "name": "colab-relay",
   "displayName": "Colab Compute Relay",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Headless Google Colab GPU/TPU compute relay with Compute Unit caps, Euler-compatible outbox/inbox queues, warm-pool TTL, and guaranteed VM teardown.",
   "author": {
     "name": "Daniel Steinhauser",

@@ -14,7 +14,7 @@ Headless Google Colab GPU/TPU compute relay for **macOS and Linux** — turns Go
 | :--- | :--- | :--- |
 | **Spend & GPU guardrails** | An agent can spin up any GPU tier or blow through your monthly quota | Enforces host-side `caps` outside every workspace (`MAX_DAY_CU`, `MAX_BATCH_CU`, reserve floor, exact-GPU matching, `H100` off by default) |
 | **Idle VM leaks** | Easy to leave a GPU burning Compute Units if a chat times out, crashes, or gets closed | Guaranteed `colab stop` on completion, timeout, or cancel, plus a periodic orphan reaper |
-| **Async agent workflow** | Ties up the chat turn, triggers repeated shell approvals, and risks losing output on timeouts | Submit-and-sleep queue via MCP or `.colab_relay/outbox/` with 30s incremental `stdout.log` and artifact pulling into `inbox/` |
+| **Async agent workflow** | Ties up the chat turn, triggers repeated shell approvals, and risks losing output on timeouts | Submit-and-sleep FIFO queue (`STATE=QUEUED` + slot-aware `HTTP 412` waiting) via MCP or `.colab_relay/outbox/` with 30s incremental `stdout.log` and artifact pulling into `inbox/` |
 | **Code sync & secrets** | Manual tar/upload commands and risk of leaking `HF_TOKEN` into shell logs or repos | Automatic repo packaging plus `chmod 600` secret injection scrubbed on the VM right after startup |
 | **Busy GPU pools & cold starts** | Manual retry loops fail or stall when `L4`/`A100` pools are congested | Automatic exponential backoff, optional async Public API allocation, and bounded kernel readiness checks |
 | **At-a-glance monitoring** | Check terminals manually to see if anything is still running | Unified `status` CLI/MCP plus an optional macOS menu-bar icon showing live CU balance, burn rate, and active VMs |

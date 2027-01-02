@@ -804,6 +804,126 @@ class TestRelayAllocationAndReaper(unittest.TestCase):
         self.assertTrue(res["stale"])
         self.assertGreaterEqual(res["age_hours"], 29.0)
 
+    def test_default_max_concurrent_vms_one_queues_fifo_and_cancels_queued(self):
+        import time
+
+        self.assertEqual(self.relay.load_caps()["MAX_CONCURRENT_VMS"], 1)
+        with open(self.mock_state, "w", encoding="utf-8") as f:
+            json.dump({"sessions": [], "new_responses": {"L4": {"rc": 0}}}, f)
+        _write_mock_colab(self.mock_bin, self.mock_log, self.mock_state)
+
+        outbox = os.path.join(self.home, "jobs", ".colab_relay", "outbox")
+        self._submit_script_batch("b_q1", "L4", [])
+        self._submit_script_batch("b_q2", "L4", [])
+        self._submit_script_batch("b_q3", "L4", [])
+        # Ensure deterministic submission order via mtime
+        base = time.time() - 10
+        for idx, nm in enumerate(("b_q1", "b_q2", "b_q3")):
+            os.utime(os.path.join(outbox, f"{nm}.batch"), (base + idx, base + idx))
+
+        summary = self.relay.run_cycle(force_refresh=True)
+        self.assertEqual(summary["active_vms"], 1)
+        self.assertEqual(summary["queued_batches"], 2)
+
+        calls = self._read_calls()
+        self.assertEqual(sum(1 for c in calls if c[0] == "new"), 1)
+
+        rs = relay_mod.read_json(self.relay.runtime_state_path, {})
+        self.assertEqual(rs["batches"]["default/b_q1"]["state"], "RUNNING")
+        self.assertEqual(rs["batches"]["default/b_q2"]["state"], "QUEUED")
+        self.assertEqual(rs["batches"]["default/b_q2"]["queue_pos"], 1)
+        self.assertEqual(rs["batches"]["default/b_q2"]["tasks"]["0"]["launch_attempts"], 0)
+        self.assertEqual(rs["batches"]["default/b_q3"]["state"], "QUEUED")
+        self.assertEqual(rs["batches"]["default/b_q3"]["queue_pos"], 2)
+        self.assertNotIn("started_ts", rs["batches"]["default/b_q2"])
+
+        st_q2 = relay_mod.parse_kv_file(os.path.join(self.home, "jobs", ".colab_relay", "inbox", "b_q2", "STATUS"))
+        self.assertEqual(st_q2["STATE"], "QUEUED")
+        self.assertEqual(st_q2["QUEUE_POS"], "1")
+        self.assertEqual(st_q2["ELAPSED_S"], "0.0")
+
+        load_kv = relay_mod.parse_kv_file(self.relay.load_path)
+        self.assertEqual(load_kv["QUEUED_BATCHES"], "2")
+
+        st_dict = self.relay.status_dict(refresh=False)
+        self.assertEqual([b["name"] for b in st_dict["active_batches"]], ["b_q1", "b_q2", "b_q3"])
+        self.assertEqual(st_dict["active_batches"][1]["queue_position"], 1)
+        self.assertEqual(st_dict["active_batches"][2]["queue_position"], 2)
+
+        # Cancel b_q2 while queued -> transitions to CANCELLED and b_q3 becomes #1
+        with open(os.path.join(outbox, "b_q2.cancel"), "w", encoding="utf-8") as f:
+            f.write("cancel\n")
+        # Also mark b_q1's task as DONE in runtime_state to simulate completion on the next cycle
+        rs["batches"]["default/b_q1"]["state"] = "DONE"
+        rs["batches"]["default/b_q1"]["ended_ts"] = time.time()
+        rs["batches"]["default/b_q1"]["tasks"]["0"]["state"] = "DONE"
+        relay_mod.atomic_write_json(self.relay.runtime_state_path, rs)
+
+        summary2 = self.relay.run_cycle(force_refresh=True)
+        rs2 = relay_mod.read_json(self.relay.runtime_state_path, {})
+        self.assertEqual(rs2["batches"]["default/b_q2"]["state"], "CANCELLED")
+        self.assertEqual(rs2["batches"]["default/b_q3"]["state"], "RUNNING")
+        self.assertIsNone(rs2["batches"]["default/b_q3"].get("queue_pos"))
+        self.assertEqual(summary2["active_vms"], 1)
+        self.assertEqual(summary2["queued_batches"], 0)
+
+    def test_http_412_with_active_session_waits_without_burning_attempts(self):
+        with open(os.path.join(self.home, "caps"), "w", encoding="utf-8") as f:
+            f.write("MAX_CONCURRENT_VMS=2\nALLOWED_ACCELERATORS=CPU,T4,L4\n")
+        with open(self.mock_state, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "sessions": ["[browser_nb] gpu-l4-ext | Hardware: L4 | Shape: Standard | Variant: GPU"],
+                    "new_responses": {"L4": {"rc": 1, "stderr": "TOO_MANY_ACTIVE_RUNTIMES: HTTP 412"}},
+                },
+                f,
+            )
+        _write_mock_colab(self.mock_bin, self.mock_log, self.mock_state)
+        self._submit_script_batch("b_wait412", "L4", [])
+
+        # Cycle 1: hits 412 once, sees 1 active external session -> parks in QUEUED with 0 launch_attempts
+        self.relay.run_cycle(force_refresh=True)
+        rs = relay_mod.read_json(self.relay.runtime_state_path, {})
+        b = rs["batches"]["default/b_wait412"]
+        self.assertEqual(b["state"], "QUEUED")
+        self.assertEqual(b["tasks"]["0"]["launch_attempts"], 0)
+        self.assertEqual(b["tasks"]["0"]["wait_for_session_drop_from"], 1)
+        self.assertEqual(sum(1 for c in self._read_calls() if c[0] == "new"), 1)
+
+        # Cycles 2 & 3 while external session still active -> ZERO extra `colab new` calls!
+        self.relay.run_cycle(force_refresh=True)
+        self.relay.run_cycle(force_refresh=True)
+        self.assertEqual(sum(1 for c in self._read_calls() if c[0] == "new"), 1)
+        rs_mid = relay_mod.read_json(self.relay.runtime_state_path, {})
+        self.assertEqual(rs_mid["batches"]["default/b_wait412"]["state"], "QUEUED")
+        self.assertEqual(rs_mid["batches"]["default/b_wait412"]["tasks"]["0"]["launch_attempts"], 0)
+
+        # External session ends -> batch launches immediately on the next cycle!
+        with open(self.mock_state, "w", encoding="utf-8") as f:
+            json.dump({"sessions": [], "new_responses": {"L4": {"rc": 0}}}, f)
+        self.relay.run_cycle(force_refresh=True)
+        rs_done = relay_mod.read_json(self.relay.runtime_state_path, {})
+        self.assertEqual(rs_done["batches"]["default/b_wait412"]["state"], "RUNNING")
+        self.assertEqual(rs_done["batches"]["default/b_wait412"]["tasks"]["0"]["state"], "RUNNING")
+        self.assertEqual(sum(1 for c in self._read_calls() if c[0] == "new"), 2)
+
+    def test_http_412_with_zero_sessions_still_counts_attempts(self):
+        with open(self.mock_state, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "sessions": [],
+                    "new_responses": {"L4": {"rc": 1, "stderr": "HTTP 412 Precondition Failed"}},
+                },
+                f,
+            )
+        _write_mock_colab(self.mock_bin, self.mock_log, self.mock_state)
+        self._submit_script_batch("b_412_zero", "L4", [])
+        self.relay.run_cycle(force_refresh=True)
+        rs = relay_mod.read_json(self.relay.runtime_state_path, {})
+        b = rs["batches"]["default/b_412_zero"]
+        self.assertEqual(b["state"], "QUEUED")
+        self.assertEqual(b["tasks"]["0"]["launch_attempts"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

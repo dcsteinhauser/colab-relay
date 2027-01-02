@@ -45,7 +45,7 @@ TOOLS = [
     },
     {
         "name": "colab_relay_submit_script",
-        "description": "Submit a headless GPU/TPU/CPU command or training script to colab-relay. Syncs the linked project code (or runs in default workspace), injects whitelisted ~/colab-relay/secrets.env vars, sticks strictly to the requested gpu by default (optional same/lower-tier gpu_fallback only; higher-tier fallback is blocked by ALLOW_HIGHER_TIER_FALLBACK=0), streams stdout.log every 30s, pulls matched artifacts, and guarantees VM teardown.",
+        "description": "Submit a headless GPU/TPU/CPU command or training script to colab-relay. You can enqueue multiple batches upfront without waiting for the active VM to finish — extra batches enter STATE=QUEUED (with QUEUE_POS) and drain strictly FIFO as VM slots free up without triggering HTTP 412 failures. Syncs the linked project code (or runs in default workspace), injects whitelisted ~/colab-relay/secrets.env vars, sticks strictly to the requested gpu by default (optional same/lower-tier gpu_fallback only; higher-tier fallback is blocked by ALLOW_HIGHER_TIER_FALLBACK=0), streams stdout.log every 30s, pulls matched artifacts, and guarantees VM teardown.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -118,7 +118,7 @@ TOOLS = [
     },
     {
         "name": "colab_relay_submit_configs",
-        "description": "Submit an eth-euler-relay compatible config-array batch ({id, module, fn, kwargs}) to a linked project. Sticks strictly to the requested gpu by default; optional same/lower-tier gpu_fallback only (higher-tier fallback is blocked by ALLOW_HIGHER_TIER_FALLBACK=0).",
+        "description": "Submit an eth-euler-relay compatible config-array batch ({id, module, fn, kwargs}) to a linked project. Multiple batches can be queued upfront (STATE=QUEUED, FIFO drain as VM slots free up). Sticks strictly to the requested gpu by default; optional same/lower-tier gpu_fallback only (higher-tier fallback is blocked by ALLOW_HIGHER_TIER_FALLBACK=0).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -150,7 +150,7 @@ TOOLS = [
     },
     {
         "name": "colab_relay_batch_status",
-        "description": "Inspect a batch's STATUS (including REQUESTED_ACCELERATOR vs actual ACCELERATOR and backoff REASON), completed/failed counts, artifacts, FAIL_SAMPLE.txt, and recent stdout.log lines.",
+        "description": "Inspect a batch's STATUS (including STATE=QUEUED/RUNNING/DONE/FAILED/HELD_*, QUEUE_POS, REQUESTED_ACCELERATOR vs actual ACCELERATOR, and any backoff/slot-wait REASON), completed/failed counts, artifacts, FAIL_SAMPLE.txt, and recent stdout.log lines.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -293,7 +293,7 @@ def _handle_tool(name, args):
             "batch": bname,
             "inbox_dir": os.path.join(proj["dir"], "inbox", bname),
             "daemon": daemon_info,
-            "next_step_hint": "Schedule a 45s timer once to confirm STATE=RUNNING (or fallback allocation) and check stdout.log, then use zero-token schedule timers.",
+            "next_step_hint": "Schedule a 45s timer once to confirm STATE=RUNNING (or STATE=QUEUED with QUEUE_POS if another VM is active; queued jobs drain FIFO automatically) and check stdout.log, then use zero-token schedule timers.",
             **meta,
         }
 
@@ -463,7 +463,7 @@ def main():
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "colab-relay", "version": "0.1.2"},
+                    "serverInfo": {"name": "colab-relay", "version": "0.1.3"},
                 },
             }
         elif method == "ping":

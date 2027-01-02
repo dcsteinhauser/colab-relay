@@ -13,7 +13,9 @@ MAX_DAY_CU=150
 MAX_ROLLING_30D_CU=800
 
 # Maximum concurrent Colab VMs managed by colab-relay across all projects.
-MAX_CONCURRENT_VMS=2
+# Default is 1 (matching Colab's typical 1-GPU concurrency limit so extra submitted jobs
+# queue cleanly in FIFO order without triggering HTTP 412 errors). Raise if your plan supports 2+.
+MAX_CONCURRENT_VMS=1
 
 # Maximum walltime per task (HH:MM:SS). Tasks exceeding TIME are killed, partial logs pulled, and VM stopped.
 MAX_TIME=12:00:00
